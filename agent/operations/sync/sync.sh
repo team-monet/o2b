@@ -32,21 +32,37 @@ resolution=refs/o2b-sync/resolution
 # run (exec, below) keeps the process id and so keeps the lock.
 lock="$git_dir/o2b-sync.lock"
 busy_lock() { log "skip: another sync run ($1) is in progress"; [ "${2:-}" = accept ] && exit 1; exit 0; }
-if ! mkdir "$lock" 2>/dev/null; then
+# Succeeds when this run holds the lock, ends the run when a live sync holds it, and fails when the
+# lock is stale: left by a run that was killed, or naming a process id since reused.
+take_lock() {
+	mkdir "$lock" 2>/dev/null && return 0
 	holder=$(cat "$lock/pid" 2>/dev/null)
-	if [ "$holder" = "$$" ]; then
-		:
-	elif [ -n "$holder" ] && ps -p "$holder" -o command= 2>/dev/null | grep -q 'sync\.sh'; then
-		busy_lock "$holder" "${1:-}"
+	[ "$holder" = "$$" ] && return 0
+	if [ -n "$holder" ] && ps -p "$holder" -o command= 2>/dev/null | grep -q 'sync\.sh'; then
+		busy_lock "$holder" "$1"
 	elif [ -z "$holder" ] && [ -z "$(find "$lock" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then
-		busy_lock "starting" "${1:-}"
-	else
-		# Left by a run that was killed, or held by a process id since reused. Take it over through
-		# mkdir, so of two runs that both find it stale only one wins.
+		busy_lock "starting" "$1"
+	fi
+	return 1
+}
+if ! take_lock "${1:-}"; then
+	# One run at a time takes a stale lock over, under a guard it holds until its own process id is
+	# in the new lock. A run that waited behind it then sees a live holder rather than the stale lock.
+	guard="$lock.takeover"
+	if ! mkdir "$guard" 2>/dev/null; then
+		# A guard older than a minute was left by a run killed mid-takeover; clear it for the next run.
+		[ -n "$(find "$guard" -maxdepth 0 -mmin +1 2>/dev/null)" ] && rmdir "$guard" 2>/dev/null
+		busy_lock "taking over" "${1:-}"
+	fi
+	trap 'rmdir "$guard" 2>/dev/null' EXIT
+	if ! take_lock "${1:-}"; then
 		log "taking over a stale sync lock (${holder:-no pid})"
 		rm -rf "$lock"
 		mkdir "$lock" 2>/dev/null || busy_lock "taking over" "${1:-}"
 	fi
+	echo $$ >"$lock/pid"
+	rmdir "$guard"
+	trap - EXIT
 fi
 echo $$ >"$lock/pid"
 resolver_pid="" watchdog="" wt=""
@@ -171,13 +187,29 @@ summary_of() {
 # wrote and what the merge keeps. The sync trusts none of it: the merge must leave every other path
 # as Git merged it, no conflict marker or possible credential in the result, and `auto` stands only
 # when every line either side added survives. Otherwise it waits for the owner as `review`.
+# A proposal applies while it still merges with both this branch and origin.
+proposal_stands() {
+	git merge-tree --write-tree "$1" HEAD >/dev/null 2>&1 &&
+		git merge-tree --write-tree "$1" "$remote" >/dev/null 2>&1
+}
+# A waiting proposal that no longer applies, because this branch or origin moved against it, is
+# dropped before the notice is written, so the owner is never asked to accept a merge that cannot
+# apply, and the resolver gets another try. Without merge-tree --write-tree (Git before 2.38) the
+# proposal is kept and the resolver runs once per origin revision instead.
+drop_stale_proposal() {
+	pending=$(git rev-parse -q --verify "$resolution^{commit}") || return 0
+	git merge-tree --write-tree HEAD HEAD >/dev/null 2>&1 || return 0
+	proposal_stands "$pending" && return 0
+	git update-ref -d "$resolution"
+	rm -f "$git_dir/o2b-sync-accepted" "$git_dir/o2b-sync-resolver-tried"
+	log "dropped proposed merge $(git rev-parse --short "$pending"): it no longer merges with this branch or origin"
+}
 run_resolver() {
 	# Returns 0 only when it prepared a merge on this run.
 	resolver=$(git config --get o2b.syncResolver) || return 2
-	# A proposal still waiting for the owner stands while it still merges with origin, so the merge
-	# the owner reads in the notice is the one they accept.
-	if pending=$(git rev-parse -q --verify "$resolution^{commit}") &&
-		git merge-tree --write-tree "$pending" "$remote" >/dev/null 2>&1; then
+	# A proposal still waiting for the owner stands while it still applies, so the merge the owner
+	# reads in the notice is the one they accept.
+	if pending=$(git rev-parse -q --verify "$resolution^{commit}") && proposal_stands "$pending"; then
 		return 2
 	fi
 	[ "$(cat "$git_dir/o2b-sync-resolver-tried" 2>/dev/null)" = "$key" ] && return 2
@@ -353,6 +385,7 @@ if ! git merge-base --is-ancestor "$remote" HEAD; then
 		if [ -e "$git_dir/MERGE_HEAD" ]; then
 			conflicts=$(git -c core.quotePath=false diff --name-only --diff-filter=U)
 			git merge --abort
+			drop_stale_proposal
 			publish_notice "$conflicts" || log "conflict notice not published; retrying next run"
 			# Alert once per remote revision rather than on every run.
 			if [ "$(cat "$git_dir/o2b-sync-conflict" 2>/dev/null)" != "$key" ]; then

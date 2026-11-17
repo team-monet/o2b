@@ -148,6 +148,13 @@ printf '%s\n' "$O2B_SYNC_CONFLICTS" | while IFS= read -r f; do
 done
 printf 'auto\nKept everything.\n' >"$O2B_SYNC_RESULT"
 EOF
+cat >"$tmp/resolvers/both-review.sh" <<'EOF'
+# Keeps both sides, but leaves the merge for review.
+printf '%s\n' "$O2B_SYNC_CONFLICTS" | while IFS= read -r f; do
+	{ git show ":2:$f"; git show ":3:$f"; } >"$f" && git add -- "$f"
+done
+printf 'review\nBoth sides kept.\n' >"$O2B_SYNC_RESULT"
+EOF
 cat >"$tmp/resolvers/hang.sh" <<'EOF'
 # Never finishes, and counts its starts.
 echo started >>"$(dirname "$0")/hang-starts"
@@ -262,6 +269,20 @@ run b
 run a
 check "a hand merge clears a waiting proposal" 'converged && no_proposal'
 
+# A waiting proposal that a later local edit conflicts with no longer applies: it is dropped and
+# the resolver tries again from the current branch, rather than asking the owner to accept it.
+use_resolver both-review
+conflict_on r6
+run b
+stale=$(git -C "$tmp/b" rev-parse refs/o2b-sync/resolution)
+printf 'b r6, edited later\n' >"$tmp/b/r6.md"
+runs=$(resolver_runs)
+run b
+check "a proposal the local branch has moved against is dropped and resolved again" 'fresh=$(git -C "$tmp/b" rev-parse -q --verify refs/o2b-sync/resolution) && [ "$fresh" != "$stale" ] && [ "$(resolver_runs)" = $((runs + 1)) ] && git -C "$tmp/b" merge-tree --write-tree "$fresh" HEAD >/dev/null && grep -q "dropped proposed merge $(git -C "$tmp/b" rev-parse --short "$stale")" "$tmp/log" && git -C "$tmp/b" show "HEAD:$notice" | grep -q "accept $fresh"'
+accept "$(git -C "$tmp/b" rev-parse refs/o2b-sync/resolution)"
+run a
+check "the fresh proposal accepted converges both clones" 'converged && no_proposal'
+
 use_resolver hang
 git -C "$tmp/b" config o2b.syncResolverTimeout 2
 conflict_on r5
@@ -310,6 +331,19 @@ kill "$holder" 2>/dev/null
 wait "$holder" 2>/dev/null
 rm -rf "$tmp/b/.git/o2b-sync.lock"
 run b
+run a
+
+# A stale lock is taken over by one run at a time, under a guard; a guard left by a run killed
+# mid-takeover is cleared after a minute, so the next run can take the lock over.
+mkdir "$tmp/b/.git/o2b-sync.lock" "$tmp/b/.git/o2b-sync.lock.takeover"
+echo 999999 >"$tmp/b/.git/o2b-sync.lock/pid"
+printf 'during a takeover\n' >"$tmp/b/guarded.md"
+run b
+check "a run waits while another takes a stale lock over" '! git -C "$tmp/b" cat-file -e HEAD:guarded.md 2>/dev/null && grep -q "skip: another sync run (taking over)" "$tmp/log" && [ -d "$tmp/b/.git/o2b-sync.lock.takeover" ]'
+touch -t 202001010000 "$tmp/b/.git/o2b-sync.lock.takeover"
+run b
+run b
+check "a guard left by a killed takeover is cleared and the lock taken over" 'git -C "$tmp/b" cat-file -e HEAD:guarded.md && [ ! -e "$tmp/b/.git/o2b-sync.lock" ] && [ ! -e "$tmp/b/.git/o2b-sync.lock.takeover" ]'
 run a
 
 # Two machines in conflict at once, each with a resolver that leaves its merge for review, settle

@@ -25,7 +25,7 @@ The sync trusts none of that. It drops the attempt, alerts, and leaves the confl
 - `auto` is applied at once and pushed, and the run alerts on that machine that it resolved a conflict on its own. The merge commit carries the account.
 - `review` waits for the owner. The notice gains a **Proposed merge** section with the account and how to inspect it, and its `for_you` asks the owner to accept it with the command it prints, `sh <live-checkout>/agent/operations/sync/sync.sh accept <commit>`, run on that machine. That applies it and pushes. `accept` refuses a commit other than the waiting proposal, so a proposal replaced after the owner read the notice is never applied in its place, and it fails rather than waiting while Git is busy or another run holds the checkout. Merging by hand instead also clears the proposal.
 
-A waiting proposal stands while it still merges with `origin`. One that no longer does is replaced at the next new revision of `origin`, or dropped and retried when it no longer merges into the branch. A resolver that failed is not retried for the same revision; to retry it at once, delete `.git/o2b-sync-resolver-tried` in that checkout.
+A waiting proposal stands while it still merges with both the local branch and `origin`. One that no longer does is dropped before the notice is written, and the resolver tries again from the current branch. (Git before 2.38 lacks the check; there the proposal is replaced at the next new revision of `origin`.) A resolver that failed is not retried for the same revision; to retry it at once, delete `.git/o2b-sync-resolver-tried` in that checkout.
 
 [resolve-with-claude.sh](sync/resolve-with-claude.sh) is a resolver that asks Claude Code to do it, keeping the later dated decision where the two sides disagree and both sides' additions otherwise, and choosing `review` whenever it drops, overrides or chooses anything. A scheduled run cannot renew an interactive sign-in, so it needs a long-lived token from `claude setup-token` in the macOS keychain under the service `o2b-sync-claude`, or in `CLAUDE_CODE_OAUTH_TOKEN`. To enable it on a machine:
 
@@ -34,7 +34,7 @@ security add-generic-password -a "$USER" -s o2b-sync-claude -w
 git config o2b.syncResolver "sh '$PWD/agent/operations/sync/resolve-with-claude.sh'"
 ```
 
-Run both in the live checkout. The first prompts for the token. Each run of the sync holds `.git/o2b-sync.lock` while it works, so `accept` and a scheduled run never interleave. A lock whose process is gone, or is no longer a sync run, is taken over. A run that is stopped ends its resolver and removes the worktree.
+Run both in the live checkout. The first prompts for the token. Each run of the sync holds `.git/o2b-sync.lock` while it works, so `accept` and a scheduled run never interleave. A lock whose process is gone, or is no longer a sync run, is taken over by one run at a time, under `.git/o2b-sync.lock.takeover`; a guard left by a run killed mid-takeover is cleared after a minute. A run that is stopped ends its resolver and removes the worktree.
 
 ## Install
 
