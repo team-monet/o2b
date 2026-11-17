@@ -158,8 +158,8 @@ EOF
 }
 
 stop_resolver() {
-	[ -n "$resolver_pid" ] && kill_tree "$resolver_pid"
 	[ -n "$watchdog" ] && kill_tree "$watchdog"
+	[ -n "$resolver_pid" ] && kill_tree "$resolver_pid" 2
 	if [ -n "$wt" ]; then
 		git worktree remove --force "$wt" 2>/dev/null
 		rm -rf "$(dirname "$wt")"
@@ -168,9 +168,18 @@ stop_resolver() {
 	return 0
 }
 
+tree_of() {
+	for child in $(pgrep -P "$1" 2>/dev/null); do tree_of "$child"; done
+	echo "$1"
+}
+# Ends a process and its descendants. With a grace period, whatever ignores TERM for that long is
+# then killed outright, so a resolver cannot outlive its limit by ignoring the signal.
 kill_tree() {
-	for child in $(pgrep -P "$1" 2>/dev/null); do kill_tree "$child"; done
-	kill "$1" 2>/dev/null
+	pids=$(tree_of "$1")
+	kill $pids 2>/dev/null
+	[ -n "${2:-}" ] || return 0
+	sleep "$2"
+	kill -9 $pids $(tree_of "$1") 2>/dev/null
 	return 0
 }
 
@@ -245,7 +254,7 @@ resolve_in() {
 		O2B_SYNC_CONFLICTS=$conflicted exec sh -c "$resolver") </dev/null &
 	resolver_pid=$!
 	# A hung resolver would hold this machine's sync for good, since the scheduler starts no second run.
-	(sleep "$limit" && touch "$result.timeout" && kill_tree "$resolver_pid") >/dev/null 2>&1 &
+	(sleep "$limit" && touch "$result.timeout" && kill_tree "$resolver_pid" 10) >/dev/null 2>&1 &
 	watchdog=$!
 	wait "$resolver_pid"
 	rc=$?

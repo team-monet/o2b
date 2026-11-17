@@ -155,6 +155,11 @@ printf '%s\n' "$O2B_SYNC_CONFLICTS" | while IFS= read -r f; do
 done
 printf 'review\nBoth sides kept.\n' >"$O2B_SYNC_RESULT"
 EOF
+cat >"$tmp/resolvers/deaf.sh" <<'EOF'
+# Never finishes, and ignores TERM.
+trap '' TERM
+sleep 60
+EOF
 cat >"$tmp/resolvers/hang.sh" <<'EOF'
 # Never finishes, and counts its starts.
 echo started >>"$(dirname "$0")/hang-starts"
@@ -289,6 +294,13 @@ conflict_on r5
 started=$(date +%s)
 run b
 check "a hung resolver is stopped and leaves the conflict to a person" '[ $(( $(date +%s) - started )) -lt 30 ] && no_proposal && [ -e "$tmp/b/$notice" ] && grep -q "resolver: stopped after 2s" "$tmp/log" && [ "$(git -C "$tmp/b" worktree list | wc -l | tr -d " ")" = 1 ]'
+use_resolver deaf
+printf 'deaf\n' >>"$tmp/a/r5.md"
+run a
+started=$(date +%s)
+run b
+check "a resolver that ignores TERM is killed after a grace period" '[ $(( $(date +%s) - started )) -lt 30 ] && [ "$(grep -c "resolver: stopped after 2s" "$tmp/log")" = 2 ] && ! pgrep -f "$tmp/resolvers/deaf.sh" >/dev/null && [ "$(git -C "$tmp/b" worktree list | wc -l | tr -d " ")" = 1 ] && [ ! -e "$tmp/b/.git/o2b-sync.lock" ]'
+use_resolver hang
 git -C "$tmp/b" config --unset o2b.syncResolverTimeout
 # Stopped mid-run, the run takes its resolver and worktree with it and leaves no lock.
 printf 'more\n' >>"$tmp/a/r5.md"
