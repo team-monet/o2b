@@ -34,7 +34,7 @@ security add-generic-password -a "$USER" -s o2b-sync-claude -w
 git config o2b.syncResolver "sh '$PWD/agent/operations/sync/resolve-with-claude.sh'"
 ```
 
-Run both in the live checkout. The first prompts for the token. Each run of the sync holds `.git/o2b-sync.lock` while it works, so `accept` and a scheduled run never interleave.
+Run both in the live checkout. The first prompts for the token. Each run of the sync holds `.git/o2b-sync.lock` while it works, so `accept` and a scheduled run never interleave. A lock whose process is gone, or is no longer a sync run, is taken over. A run that is stopped ends its resolver and removes the worktree.
 
 ## Install
 

@@ -149,7 +149,8 @@ done
 printf 'auto\nKept everything.\n' >"$O2B_SYNC_RESULT"
 EOF
 cat >"$tmp/resolvers/hang.sh" <<'EOF'
-# Never finishes.
+# Never finishes, and counts its starts.
+echo started >>"$(dirname "$0")/hang-starts"
 sleep 60
 EOF
 cat >"$tmp/resolvers/ours.sh" <<'EOF'
@@ -268,12 +269,48 @@ started=$(date +%s)
 run b
 check "a hung resolver is stopped and leaves the conflict to a person" '[ $(( $(date +%s) - started )) -lt 30 ] && no_proposal && [ -e "$tmp/b/$notice" ] && grep -q "resolver: stopped after 2s" "$tmp/log" && [ "$(git -C "$tmp/b" worktree list | wc -l | tr -d " ")" = 1 ]'
 git -C "$tmp/b" config --unset o2b.syncResolverTimeout
+# Stopped mid-run, the run takes its resolver and worktree with it and leaves no lock.
+printf 'more\n' >>"$tmp/a/r5.md"
+run a
+starts=$(cat "$tmp/resolvers/hang-starts" 2>/dev/null | wc -l)
+(PATH="$tmp/host-b:$PATH" exec sh "$tmp/b/agent/operations/sync/sync.sh" >>"$tmp/log" 2>&1) &
+stopped=$!
+i=0
+while [ "$(cat "$tmp/resolvers/hang-starts" 2>/dev/null | wc -l)" -le "$starts" ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+hung=$(pgrep -f "$tmp/resolvers/hang.sh")
+kill -TERM "$stopped"
+wait "$stopped" 2>/dev/null
+sleep 1
+check "a run stopped mid-resolve leaves no resolver, worktree or lock" '[ -n "$hung" ] && ! kill -0 $hung 2>/dev/null && [ "$(git -C "$tmp/b" worktree list | wc -l | tr -d " ")" = 1 ] && [ ! -e "$tmp/b/.git/o2b-sync.lock" ]'
 git -C "$tmp/b" merge -q --no-edit origin/main >/dev/null 2>&1
 printf 'merged\n' >"$tmp/b/r5.md"
 git -C "$tmp/b" add r5.md && git -C "$tmp/b" commit -q --no-edit
 run b
 run a
 git -C "$tmp/b" config --unset o2b.syncResolver
+
+# The lock: a live run holds it; one left by a killed run, or naming a process id since reused, does not.
+mkdir "$tmp/b/.git/o2b-sync.lock"
+sleep 30 &
+reused=$!
+echo "$reused" >"$tmp/b/.git/o2b-sync.lock/pid"
+printf 'after a crash\n' >"$tmp/b/crash.md"
+run b
+check "a lock naming a reused process id is taken over" 'git -C "$tmp/b" cat-file -e HEAD:crash.md && [ ! -e "$tmp/b/.git/o2b-sync.lock" ]'
+kill "$reused" 2>/dev/null
+cp "$tmp/b/agent/operations/sync/sync.sh" "$tmp/fake-sync.sh"
+printf 'sleep 30\n' >"$tmp/fake-sync.sh"
+sh "$tmp/fake-sync.sh" &
+holder=$!
+mkdir "$tmp/b/.git/o2b-sync.lock" && echo "$holder" >"$tmp/b/.git/o2b-sync.lock/pid"
+printf 'while held\n' >"$tmp/b/held.md"
+run b
+check "a lock held by a running sync is respected" '! git -C "$tmp/b" cat-file -e HEAD:held.md 2>/dev/null && grep -q "skip: another sync run ($holder)" "$tmp/log"'
+kill "$holder" 2>/dev/null
+wait "$holder" 2>/dev/null
+rm -rf "$tmp/b/.git/o2b-sync.lock"
+run b
+run a
 
 # Two machines in conflict at once, each with a resolver that leaves its merge for review, settle
 # rather than taking each other's notices for news.

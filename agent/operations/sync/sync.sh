@@ -31,16 +31,28 @@ resolution=refs/o2b-sync/resolution
 # One run at a time, so a scheduled run and the owner's `accept` never interleave. A rerun of this
 # run (exec, below) keeps the process id and so keeps the lock.
 lock="$git_dir/o2b-sync.lock"
+busy_lock() { log "skip: another sync run ($1) is in progress"; [ "${2:-}" = accept ] && exit 1; exit 0; }
 if ! mkdir "$lock" 2>/dev/null; then
 	holder=$(cat "$lock/pid" 2>/dev/null)
-	if [ -n "$holder" ] && [ "$holder" != "$$" ] && kill -0 "$holder" 2>/dev/null; then
-		log "skip: another sync run ($holder) is in progress"
-		[ "${1:-}" = accept ] && exit 1
-		exit 0
+	if [ "$holder" = "$$" ]; then
+		:
+	elif [ -n "$holder" ] && ps -p "$holder" -o command= 2>/dev/null | grep -q 'sync\.sh'; then
+		busy_lock "$holder" "${1:-}"
+	elif [ -z "$holder" ] && [ -z "$(find "$lock" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then
+		busy_lock "starting" "${1:-}"
+	else
+		# Left by a run that was killed, or held by a process id since reused. Take it over through
+		# mkdir, so of two runs that both find it stale only one wins.
+		log "taking over a stale sync lock (${holder:-no pid})"
+		rm -rf "$lock"
+		mkdir "$lock" 2>/dev/null || busy_lock "taking over" "${1:-}"
 	fi
 fi
 echo $$ >"$lock/pid"
+resolver_pid="" watchdog="" wt=""
 trap 'rm -rf "$lock"' EXIT
+# Stopped mid-run (launchd bootout, logout): end a running resolver and its worktree with this run.
+trap 'stop_resolver; exit 143' INT TERM
 
 for f in index.lock MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply; do
 	if [ -e "$git_dir/$f" ]; then
@@ -129,6 +141,17 @@ The first sync there that merges cleanly removes this file.
 EOF
 }
 
+stop_resolver() {
+	[ -n "$resolver_pid" ] && kill_tree "$resolver_pid"
+	[ -n "$watchdog" ] && kill_tree "$watchdog"
+	if [ -n "$wt" ]; then
+		git worktree remove --force "$wt" 2>/dev/null
+		rm -rf "$(dirname "$wt")"
+		git worktree prune
+	fi
+	return 0
+}
+
 kill_tree() {
 	for child in $(pgrep -P "$1" 2>/dev/null); do kill_tree "$child"; done
 	kill "$1" 2>/dev/null
@@ -169,6 +192,7 @@ run_resolver() {
 	git worktree remove --force "$wt" 2>/dev/null
 	rm -rf "$work"
 	git worktree prune
+	wt=""
 	return $status
 }
 
@@ -184,15 +208,18 @@ resolve_in() {
 	untouched=$(merged)
 	log "resolver: running for $(printf '%s\n' "$conflicted" | wc -l | tr -d ' ') conflicted file(s)"
 	limit=$(git config --get o2b.syncResolverTimeout || echo 900)
+	case $limit in '' | *[!0-9]*) log "resolver: o2b.syncResolverTimeout is not whole seconds; using 900"; limit=900 ;; esac
 	(cd "$wt" && O2B_SYNC_RESULT=$result O2B_SYNC_BRANCH=$branch O2B_SYNC_HOST=$host \
 		O2B_SYNC_CONFLICTS=$conflicted exec sh -c "$resolver") </dev/null &
-	pid=$!
+	resolver_pid=$!
 	# A hung resolver would hold this machine's sync for good, since the scheduler starts no second run.
-	(sleep "$limit" && touch "$result.timeout" && kill_tree "$pid") >/dev/null 2>&1 &
+	(sleep "$limit" && touch "$result.timeout" && kill_tree "$resolver_pid") >/dev/null 2>&1 &
 	watchdog=$!
-	wait "$pid"
+	wait "$resolver_pid"
 	rc=$?
 	kill_tree "$watchdog"
+	wait "$watchdog" 2>/dev/null
+	resolver_pid="" watchdog=""
 	[ -e "$result.timeout" ] && { log "resolver: stopped after ${limit}s"; return 1; }
 	[ $rc -eq 0 ] || { log "resolver: command failed"; return 1; }
 
