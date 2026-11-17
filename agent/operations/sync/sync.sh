@@ -158,7 +158,10 @@ EOF
 }
 
 stop_resolver() {
-	[ -n "$watchdog" ] && kill_tree "$watchdog"
+	if [ -n "$watchdog" ]; then
+		# Past the limit the watchdog is already ending the resolver; let it finish.
+		if [ -n "${result:-}" ] && [ -e "$result.timeout" ]; then wait "$watchdog" 2>/dev/null; else kill_tree "$watchdog"; fi
+	fi
 	[ -n "$resolver_pid" ] && kill_tree "$resolver_pid" 2
 	if [ -n "$wt" ]; then
 		git worktree remove --force "$wt" 2>/dev/null
@@ -258,7 +261,9 @@ resolve_in() {
 	watchdog=$!
 	wait "$resolver_pid"
 	rc=$?
-	kill_tree "$watchdog"
+	# Once the limit is reached, the watchdog finishes ending the tree it captured: the resolver's own
+	# shell may end on TERM while a child that ignores it lives on until the KILL.
+	[ -e "$result.timeout" ] || kill_tree "$watchdog"
 	wait "$watchdog" 2>/dev/null
 	resolver_pid="" watchdog=""
 	[ -e "$result.timeout" ] && { log "resolver: stopped after ${limit}s"; return 1; }

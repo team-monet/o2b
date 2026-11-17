@@ -156,9 +156,10 @@ done
 printf 'review\nBoth sides kept.\n' >"$O2B_SYNC_RESULT"
 EOF
 cat >"$tmp/resolvers/deaf.sh" <<'EOF'
-# Never finishes, and ignores TERM.
-trap '' TERM
-sleep 60
+# Never finishes. Its own shell ends on TERM, but its child ignores TERM and would outlive it.
+(trap '' TERM; exec sleep 60) &
+echo $! >"$(dirname "$0")/deaf-child"
+wait
 EOF
 cat >"$tmp/resolvers/hang.sh" <<'EOF'
 # Never finishes, and counts its starts.
@@ -299,7 +300,7 @@ printf 'deaf\n' >>"$tmp/a/r5.md"
 run a
 started=$(date +%s)
 run b
-check "a resolver that ignores TERM is killed after a grace period" '[ $(( $(date +%s) - started )) -lt 30 ] && [ "$(grep -c "resolver: stopped after 2s" "$tmp/log")" = 2 ] && ! pgrep -f "$tmp/resolvers/deaf.sh" >/dev/null && [ "$(git -C "$tmp/b" worktree list | wc -l | tr -d " ")" = 1 ] && [ ! -e "$tmp/b/.git/o2b-sync.lock" ]'
+check "a resolver child that ignores TERM is killed after a grace period" '[ $(( $(date +%s) - started )) -lt 30 ] && [ "$(grep -c "resolver: stopped after 2s" "$tmp/log")" = 2 ] && ! pgrep -f "$tmp/resolvers/deaf.sh" >/dev/null && ! kill -0 "$(cat "$tmp/resolvers/deaf-child")" 2>/dev/null && [ "$(git -C "$tmp/b" worktree list | wc -l | tr -d " ")" = 1 ] && [ ! -e "$tmp/b/.git/o2b-sync.lock" ]'
 use_resolver hang
 git -C "$tmp/b" config --unset o2b.syncResolverTimeout
 # Stopped mid-run, the run takes its resolver and worktree with it and leaves no lock.
