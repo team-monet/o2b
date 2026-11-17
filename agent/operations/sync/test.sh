@@ -132,6 +132,92 @@ git -C "$tmp/b" add 노트.md && git -C "$tmp/b" commit -q --no-edit
 run b && run a
 check "second conflict clears the same way" '[ ! -e "$tmp/a/$notice" ] && [ ! -e "$tmp/b/$notice" ] && [ "$(head_of a)" = "$(head_of b)" ] && [ "$(head_of a)" = "$(remote_head)" ]'
 
+# The optional conflict resolver. Stand-in resolvers act on the conflicted files the sync names.
+mkdir "$tmp/resolvers"
+cat >"$tmp/resolvers/both.sh" <<'EOF'
+# Keeps both sides' lines and claims nothing was lost.
+printf '%s\n' "$O2B_SYNC_CONFLICTS" | while IFS= read -r f; do
+	{ git show ":2:$f"; git show ":3:$f"; } >"$f" && git add -- "$f"
+done
+printf 'auto\nBoth sides kept.\n' >"$O2B_SYNC_RESULT"
+echo run >>"$(dirname "$O2B_SYNC_RESULT")/../count" 2>/dev/null
+EOF
+cat >"$tmp/resolvers/ours.sh" <<'EOF'
+# Keeps only this machine's side, yet claims auto.
+printf '%s\n' "$O2B_SYNC_CONFLICTS" | while IFS= read -r f; do git checkout --ours -- "$f" && git add -- "$f"; done
+printf 'auto\nKept ours.\n' >"$O2B_SYNC_RESULT"
+EOF
+cat >"$tmp/resolvers/stray.sh" <<'EOF'
+# Resolves, but also edits a file Git had merged.
+printf '%s\n' "$O2B_SYNC_CONFLICTS" | while IFS= read -r f; do git checkout --ours -- "$f" && git add -- "$f"; done
+printf 'stray\n' >>stray.md && git add stray.md
+printf 'review\nKept ours.\n' >"$O2B_SYNC_RESULT"
+EOF
+cat >"$tmp/resolvers/markers.sh" <<'EOF'
+# Stages the file with its conflict markers still in it.
+printf '%s\n' "$O2B_SYNC_CONFLICTS" | while IFS= read -r f; do git add -- "$f"; done
+printf 'review\nDone.\n' >"$O2B_SYNC_RESULT"
+EOF
+use_resolver() { git -C "$tmp/b" config o2b.syncResolver "sh '$tmp/resolvers/$1.sh'"; }
+conflict_on() {
+	printf 'a %s\n' "$1" >"$tmp/a/$1.md"
+	printf 'b %s\n' "$1" >"$tmp/b/$1.md"
+	run a
+}
+converged() { [ ! -e "$tmp/a/$notice" ] && [ ! -e "$tmp/b/$notice" ] && [ "$(head_of a)" = "$(head_of b)" ] && [ "$(head_of a)" = "$(remote_head)" ]; }
+no_proposal() { ! git -C "$tmp/b" rev-parse -q --verify refs/o2b-sync/resolution >/dev/null; }
+resolver_runs() { grep -c "resolver: running" "$tmp/log"; }
+
+use_resolver both
+conflict_on r1
+run b
+check "auto resolution is applied and pushed in the same run" '[ "$(cat "$tmp/b/r1.md")" = "$(printf "b r1\na r1")" ] && [ "$(head_of b)" = "$(remote_head)" ] && [ ! -e "$tmp/b/$notice" ]'
+check "auto resolution leaves no worktree or proposal behind" '[ "$(git -C "$tmp/b" worktree list | wc -l | tr -d " ")" = 1 ] && no_proposal'
+run a
+check "auto resolution converges both clones" 'converged'
+runs=$(resolver_runs)
+printf 'r1 again\n' >>"$tmp/b/r1.md"
+run b
+run a
+check "a clean run does not call the resolver" '[ "$(resolver_runs)" = "$runs" ] && converged'
+
+use_resolver ours
+conflict_on r2
+alerts_before=$(alerts)
+run b
+check "auto that drops a side's lines is held for review" '[ "$(cat "$tmp/b/r2.md")" = "b r2" ] && git -C "$tmp/b" rev-parse -q --verify refs/o2b-sync/resolution >/dev/null && [ "$(git -C "$tmp/b" cat-file commit refs/o2b-sync/resolution | sed -n "s/^O2B-Resolution: //p")" = review ]'
+check "the proposal reaches origin in the notice" 'git -C "$tmp/remote.git" show "main:$notice" >"$tmp/notice" && grep -q "^## Proposed merge" "$tmp/notice" && grep -q "^> Kept ours." "$tmp/notice" && grep -q "^for_you: .*sync.sh.. accept" "$tmp/notice" && grep -q "^for_you: .*merge origin/main by hand in" "$tmp/notice"'
+check "the proposal alerts once, after the conflict alert" '[ "$(alerts)" = $((alerts_before + 2)) ] && tail -1 "$tmp/alerts" | grep -q "waits for review"'
+held=$(head_of b)
+alerts_before=$(alerts)
+runs=$(resolver_runs)
+run b
+check "a held proposal is neither applied, alerted nor re-resolved" '[ "$(head_of b)" = "$held" ] && [ "$(alerts)" = "$alerts_before" ] && [ "$(resolver_runs)" = "$runs" ]'
+(PATH="$tmp/host-b:$PATH" sh "$tmp/b/agent/operations/sync/sync.sh" accept >>"$tmp/log" 2>&1)
+check "accept applies the proposal and clears the notice" '[ "$(cat "$tmp/b/r2.md")" = "b r2" ] && [ "$(head_of b)" = "$(remote_head)" ] && [ ! -e "$tmp/b/$notice" ] && no_proposal'
+run a
+check "accepted proposal converges both clones" 'converged'
+
+use_resolver stray
+conflict_on r3
+run b
+check "a resolver that edits a merged path is not used" 'no_proposal && [ ! -e "$tmp/b/stray.md" ] && grep -q "resolver: changed a path Git had merged" "$tmp/log"'
+use_resolver markers
+printf 'more\n' >>"$tmp/a/r3.md"
+run a
+run b
+check "a resolver that leaves conflict markers is not used" 'no_proposal && grep -q "resolver: conflict markers left in r3.md" "$tmp/log"'
+use_resolver both
+runs=$(resolver_runs)
+run b
+check "the resolver runs once per remote revision" 'no_proposal && [ -e "$tmp/b/$notice" ] && [ "$(resolver_runs)" = "$runs" ]'
+printf 'moved\n' >"$tmp/a/moved.md"
+run a
+run b
+run a
+check "origin moving gives the resolver another try, which settles it" 'converged && [ -f "$tmp/b/moved.md" ]'
+git -C "$tmp/b" config --unset o2b.syncResolver
+
 # companies/.gitignore keeps a company's files out of Git, through sync's own add as well.
 mkdir -p "$tmp/a/companies/acme/knowledge"
 cp "$(dirname "$sync_src")/../../../companies/.gitignore" "$tmp/a/companies/.gitignore"
