@@ -140,7 +140,17 @@ printf '%s\n' "$O2B_SYNC_CONFLICTS" | while IFS= read -r f; do
 	{ git show ":2:$f"; git show ":3:$f"; } >"$f" && git add -- "$f"
 done
 printf 'auto\nBoth sides kept.\n' >"$O2B_SYNC_RESULT"
-echo run >>"$(dirname "$O2B_SYNC_RESULT")/../count" 2>/dev/null
+EOF
+cat >"$tmp/resolvers/revive.sh" <<'EOF'
+# Keeps both sides but also brings back what a side deleted, and claims auto.
+printf '%s\n' "$O2B_SYNC_CONFLICTS" | while IFS= read -r f; do
+	{ git show ":1:$f"; git show ":2:$f"; git show ":3:$f"; } | awk '!seen[$0]++' >"$f" && git add -- "$f"
+done
+printf 'auto\nKept everything.\n' >"$O2B_SYNC_RESULT"
+EOF
+cat >"$tmp/resolvers/hang.sh" <<'EOF'
+# Never finishes.
+sleep 60
 EOF
 cat >"$tmp/resolvers/ours.sh" <<'EOF'
 # Keeps only this machine's side, yet claims auto.
@@ -193,7 +203,25 @@ alerts_before=$(alerts)
 runs=$(resolver_runs)
 run b
 check "a held proposal is neither applied, alerted nor re-resolved" '[ "$(head_of b)" = "$held" ] && [ "$(alerts)" = "$alerts_before" ] && [ "$(resolver_runs)" = "$runs" ]'
-(PATH="$tmp/host-b:$PATH" sh "$tmp/b/agent/operations/sync/sync.sh" accept >>"$tmp/log" 2>&1)
+accept() { (PATH="$tmp/host-b:$PATH" sh "$tmp/b/agent/operations/sync/sync.sh" accept "$@" >>"$tmp/log" 2>&1); }
+proposal=$(git -C "$tmp/b" rev-parse refs/o2b-sync/resolution)
+check "the notice names the exact proposal to accept" 'grep -q "^for_you: .* accept $proposal" "$tmp/notice"'
+printf 'unrelated\n' >"$tmp/a/unrelated.md"
+run a
+run b
+check "a proposal that still merges stands when origin moves" '[ "$(git -C "$tmp/b" rev-parse refs/o2b-sync/resolution)" = "$proposal" ]'
+accept
+status=$?
+check "accept without naming the proposal is refused" '[ $status -ne 0 ] && [ -e "$tmp/b/$notice" ] && [ ! -e "$tmp/b/.git/o2b-sync-accepted" ]'
+accept 0123456789abcdef0123456789abcdef01234567
+status=$?
+check "accept naming another commit is refused" '[ $status -ne 0 ] && [ -e "$tmp/b/$notice" ] && [ ! -e "$tmp/b/.git/o2b-sync-accepted" ]'
+touch "$tmp/b/.git/MERGE_HEAD"
+accept "$proposal"
+status=$?
+rm "$tmp/b/.git/MERGE_HEAD"
+check "accept while git is busy fails and records nothing" '[ $status -ne 0 ] && [ ! -e "$tmp/b/.git/o2b-sync-accepted" ]'
+accept "$proposal"
 check "accept applies the proposal and clears the notice" '[ "$(cat "$tmp/b/r2.md")" = "b r2" ] && [ "$(head_of b)" = "$(remote_head)" ] && [ ! -e "$tmp/b/$notice" ] && no_proposal'
 run a
 check "accepted proposal converges both clones" 'converged'
@@ -216,7 +244,64 @@ run a
 run b
 run a
 check "origin moving gives the resolver another try, which settles it" 'converged && [ -f "$tmp/b/moved.md" ]'
+
+use_resolver revive
+printf 'keep\ndrop me\nstatus: open\n' >"$tmp/a/r4.md"
+run a
+run b
+printf 'keep\nstatus: done\n' >"$tmp/b/r4.md"
+printf 'keep\ndrop me\nstatus: blocked\n' >"$tmp/a/r4.md"
+run a
+run b
+check "auto that brings back a deleted line is held for review" '[ "$(git -C "$tmp/b" cat-file commit refs/o2b-sync/resolution | sed -n "s/^O2B-Resolution: //p")" = review ] && [ "$(cat "$tmp/b/r4.md")" = "$(printf "keep\nstatus: done")" ]'
+git -C "$tmp/b" merge -q --no-edit origin/main >/dev/null 2>&1
+printf 'keep\nstatus: done\n' >"$tmp/b/r4.md"
+git -C "$tmp/b" add r4.md && git -C "$tmp/b" commit -q --no-edit
+run b
+run a
+check "a hand merge clears a waiting proposal" 'converged && no_proposal'
+
+use_resolver hang
+git -C "$tmp/b" config o2b.syncResolverTimeout 2
+conflict_on r5
+started=$(date +%s)
+run b
+check "a hung resolver is stopped and leaves the conflict to a person" '[ $(( $(date +%s) - started )) -lt 30 ] && no_proposal && [ -e "$tmp/b/$notice" ] && grep -q "resolver: stopped after 2s" "$tmp/log" && [ "$(git -C "$tmp/b" worktree list | wc -l | tr -d " ")" = 1 ]'
+git -C "$tmp/b" config --unset o2b.syncResolverTimeout
+git -C "$tmp/b" merge -q --no-edit origin/main >/dev/null 2>&1
+printf 'merged\n' >"$tmp/b/r5.md"
+git -C "$tmp/b" add r5.md && git -C "$tmp/b" commit -q --no-edit
+run b
+run a
 git -C "$tmp/b" config --unset o2b.syncResolver
+
+# Two machines in conflict at once, each with a resolver that leaves its merge for review, settle
+# rather than taking each other's notices for news.
+git clone -q "$tmp/remote.git" "$tmp/c"
+git -C "$tmp/c" remote add upstream "$tmp/framework.git"
+git -C "$tmp/b" config o2b.syncResolver "sh '$tmp/resolvers/ours.sh'"
+git -C "$tmp/c" config o2b.syncResolver "sh '$tmp/resolvers/ours.sh'"
+printf 'a r6\n' >"$tmp/a/r6.md"
+printf 'b r6\n' >"$tmp/b/r6.md"
+printf 'c r6\n' >"$tmp/c/r6.md"
+run a
+run b; run c; run b; run c
+runs=$(resolver_runs)
+settled=$(remote_head)
+alerts_before=$(alerts)
+run b; run c; run b; run c
+check "two machines in conflict at once settle" '[ "$(resolver_runs)" = "$runs" ] && [ "$(remote_head)" = "$settled" ] && [ "$(alerts)" = "$alerts_before" ]'
+for m in b c; do
+	git -C "$tmp/$m" config --unset o2b.syncResolver
+	git -C "$tmp/$m" fetch -q origin
+	if ! git -C "$tmp/$m" merge -q --no-edit origin/main >/dev/null 2>&1; then
+		printf 'merged\n' >"$tmp/$m/r6.md"
+		git -C "$tmp/$m" add -A && git -C "$tmp/$m" commit -q --no-edit
+	fi
+	run "$m"
+done
+run b; run c; run a
+check "both clear by hand and all three converge" 'converged && [ "$(head_of c)" = "$(head_of a)" ] && [ ! -e "$tmp/c/agent/work/sync-conflict-c.md" ]'
 
 # companies/.gitignore keeps a company's files out of Git, through sync's own add as well.
 mkdir -p "$tmp/a/companies/acme/knowledge"

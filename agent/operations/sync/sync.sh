@@ -2,7 +2,8 @@
 # Commit, merge, and push a live brain checkout. See ../sync.md.
 set -u
 
-root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel) || exit 1
+self=$(cd "$(dirname "$0")" && pwd -P)/$(basename "$0")
+root=$(git -C "$(dirname "$self")" rev-parse --show-toplevel) || exit 1
 cd "$root" || exit 1
 
 log() { printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$*"; }
@@ -27,19 +28,40 @@ notice="agent/work/sync-conflict-$host.md"
 # A merge prepared by the optional conflict resolver waits here until it is applied or replaced.
 resolution=refs/o2b-sync/resolution
 
-# `sync.sh accept` is the owner's approval of the merge the resolver proposed; the run then applies it.
-if [ "${1:-}" = accept ]; then
-	proposed=$(git rev-parse -q --verify "$resolution^{commit}") || { log "nothing to accept: no proposed merge"; exit 1; }
-	echo "$proposed" >"$git_dir/o2b-sync-accepted"
-	log "accepted proposed merge $(git rev-parse --short "$proposed")"
+# One run at a time, so a scheduled run and the owner's `accept` never interleave. A rerun of this
+# run (exec, below) keeps the process id and so keeps the lock.
+lock="$git_dir/o2b-sync.lock"
+if ! mkdir "$lock" 2>/dev/null; then
+	holder=$(cat "$lock/pid" 2>/dev/null)
+	if [ -n "$holder" ] && [ "$holder" != "$$" ] && kill -0 "$holder" 2>/dev/null; then
+		log "skip: another sync run ($holder) is in progress"
+		[ "${1:-}" = accept ] && exit 1
+		exit 0
+	fi
 fi
+echo $$ >"$lock/pid"
+trap 'rm -rf "$lock"' EXIT
 
 for f in index.lock MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply; do
 	if [ -e "$git_dir/$f" ]; then
 		log "skip: git busy ($f)"
+		[ "${1:-}" = accept ] && exit 1
 		exit 0
 	fi
 done
+
+# `sync.sh accept <commit>` is the owner's approval of the merge the resolver proposed; the run then
+# applies it. It names the commit the notice showed, so a proposal replaced since is never applied.
+if [ "${1:-}" = accept ]; then
+	proposed=$(git rev-parse -q --verify "$resolution^{commit}") || { log "nothing to accept: no proposed merge"; exit 1; }
+	given=$(git rev-parse -q --verify "${2:-}^{commit}" 2>/dev/null)
+	if [ "$given" != "$proposed" ]; then
+		log "refusing: the proposed merge is now $(git rev-parse --short=12 "$proposed"), not '${2:-}'; read the notice again"
+		exit 1
+	fi
+	echo "$proposed" >"$git_dir/o2b-sync-accepted"
+	log "accepted proposed merge $(git rev-parse --short "$proposed")"
+fi
 
 # Common credential formats only; this is a tripwire, not a secret scanner. An sk- key body is a long
 # random run, while a slug is short words joined by hyphens, so sk- needs 20 characters in a row
@@ -64,9 +86,9 @@ fi
 # meets the same conflict writes the same blob.
 notice_text() {
 	files=$(printf '%s\n' "$1" | sed 's/.*/- `&`/')
-	accept="sh '$root/agent/operations/sync/sync.sh' accept"
 	proposal=""
 	if pending=$(git rev-parse -q --verify "$resolution^{commit}") && [ "$(decision_of "$pending")" = review ]; then
+		accept="sh '$self' accept $pending"
 		for_you=$(printf 'Brain sync on %s stopped at a merge conflict - review the proposed merge below and accept it with `%s` there, or merge origin/%s by hand in %s there' \
 			"$host" "$accept" "$branch" "$root" | sed "s/'/''/g")
 		proposal=$(cat <<EOF
@@ -107,6 +129,12 @@ The first sync there that merges cleanly removes this file.
 EOF
 }
 
+kill_tree() {
+	for child in $(pgrep -P "$1" 2>/dev/null); do kill_tree "$child"; done
+	kill "$1" 2>/dev/null
+	return 0
+}
+
 decision_of() { git cat-file commit "$1" | sed -n 's/^O2B-Resolution: //p' | tail -1; }
 summary_of() {
 	git log -1 --format=%b "$1" | grep -v '^O2B-Resolution:' |
@@ -123,6 +151,12 @@ summary_of() {
 run_resolver() {
 	# Returns 0 only when it prepared a merge on this run.
 	resolver=$(git config --get o2b.syncResolver) || return 2
+	# A proposal still waiting for the owner stands while it still merges with origin, so the merge
+	# the owner reads in the notice is the one they accept.
+	if pending=$(git rev-parse -q --verify "$resolution^{commit}") &&
+		git merge-tree --write-tree "$pending" "$remote" >/dev/null 2>&1; then
+		return 2
+	fi
 	[ "$(cat "$git_dir/o2b-sync-resolver-tried" 2>/dev/null)" = "$key" ] && return 2
 	echo "$key" >"$git_dir/o2b-sync-resolver-tried"
 	work=$(mktemp -d) || return 1
@@ -149,8 +183,18 @@ resolve_in() {
 	merged() { git -C "$wt" -c core.quotePath=false ls-files -s | awk -F '\t' '{split($1, m, " "); if (m[3] == 0) print}' | sort; }
 	untouched=$(merged)
 	log "resolver: running for $(printf '%s\n' "$conflicted" | wc -l | tr -d ' ') conflicted file(s)"
-	(cd "$wt" && O2B_SYNC_RESULT=$result O2B_SYNC_BRANCH=$branch O2B_SYNC_HOST=$host O2B_SYNC_BRAIN=$root \
-		O2B_SYNC_CONFLICTS=$conflicted sh -c "$resolver") </dev/null || { log "resolver: command failed"; return 1; }
+	limit=$(git config --get o2b.syncResolverTimeout || echo 900)
+	(cd "$wt" && O2B_SYNC_RESULT=$result O2B_SYNC_BRANCH=$branch O2B_SYNC_HOST=$host \
+		O2B_SYNC_CONFLICTS=$conflicted exec sh -c "$resolver") </dev/null &
+	pid=$!
+	# A hung resolver would hold this machine's sync for good, since the scheduler starts no second run.
+	(sleep "$limit" && touch "$result.timeout" && kill_tree "$pid") >/dev/null 2>&1 &
+	watchdog=$!
+	wait "$pid"
+	rc=$?
+	kill_tree "$watchdog"
+	[ -e "$result.timeout" ] && { log "resolver: stopped after ${limit}s"; return 1; }
+	[ $rc -eq 0 ] || { log "resolver: command failed"; return 1; }
 
 	[ -z "$(git -C "$wt" ls-files -u)" ] || { log "resolver: left unmerged paths"; return 1; }
 	git -C "$wt" diff --quiet || { log "resolver: left unstaged edits"; return 1; }
@@ -164,28 +208,45 @@ resolve_in() {
 		[ -f "$wt/$f" ] && grep -nE '^(<<<<<<<|>>>>>>>)( |$)' "$wt/$f" >/dev/null && echo "$f"
 	done >"$result.markers"
 	[ -s "$result.markers" ] && { log "resolver: conflict markers left in $(tr '\n' ' ' <"$result.markers")"; return 1; }
-	hits=$(git -C "$wt" diff --cached -U0 --no-color --no-ext-diff "$ours" |
-		awk '/^\+\+\+ /{f=substr($0,7); next} /^\+/{print f "\t" $0}' |
+	# Only what the resolver wrote: the conflicted files, measured against this machine's side.
+	hits=$(printf '%s\n' "$conflicted" | while IFS= read -r f; do
+		git -C "$wt" diff --cached -U0 --no-color --no-ext-diff "$ours" -- "$f"
+	done | awk '/^\+\+\+ /{f=substr($0,7); next} /^\+/{print f "\t" $0}' |
 		grep -E "$secrets" | cut -f1 | sort -u | tr '\n' ' ')
 	[ -z "$hits" ] || { alert "Conflict resolver wrote a possible credential in: $hits- not used"; return 1; }
+	[ "$(git -C "$wt" rev-parse -q --verify MERGE_HEAD)" = "$remote" ] || { log "resolver: the merge is no longer in progress"; return 1; }
 
 	decision=$(head -1 "$result" 2>/dev/null)
 	summary=$(sed 1d "$result" 2>/dev/null)
 	case $decision in auto | review) ;; *) log "resolver: no decision in its result"; return 1 ;; esac
 	[ -n "$(printf '%s' "$summary" | tr -d '[:space:]')" ] || { log "resolver: no account in its result"; return 1; }
-	# `auto` claims nothing either side wrote was lost; check that every line each side added is kept.
+	# The account is published in the notice.
+	printf '%s\n' "$summary" | grep -qE "$secrets" && { alert "Conflict resolver's account holds a possible credential - not used"; return 1; }
+	# `auto` claims both sides' changes are in the result and nothing else. Check that, as counts of
+	# non-blank lines: each line appears as often as the base plus what each side added or removed.
+	# A line one side added must stay, and a line one side deleted must not come back.
 	if [ "$decision" = auto ]; then
-		lost=$(printf '%s\n' "$conflicted" | while IFS= read -r f; do
-			for side in "$ours" "$remote"; do
-				git diff -U0 --no-color --no-ext-diff "$base" "$side" -- "$f" |
-					awk '/^\+\+\+ /{next} /^\+/{print substr($0, 2)}' | grep -v '^[[:space:]]*$' | while IFS= read -r line; do
-						grep -qxF -- "$line" "$wt/$f" 2>/dev/null || { echo "$f"; break; }
-					done
-			done
+		off=$(printf '%s\n' "$conflicted" | while IFS= read -r f; do
+			{
+				git show "$base:$f" 2>/dev/null | sed 's/^/b /'
+				git show "$ours:$f" 2>/dev/null | sed 's/^/o /'
+				git show "$remote:$f" 2>/dev/null | sed 's/^/t /'
+				[ -f "$wt/$f" ] && sed 's/^/r /' "$wt/$f"
+			} | awk -v f="$f" '
+				{ tag = substr($0, 1, 1); line = substr($0, 3) }
+				line ~ /^[[:space:]]*$/ { next }
+				{ n[tag, line]++; seen[line] }
+				END {
+					for (l in seen) {
+						want = n["o", l] + n["t", l] - n["b", l]
+						if (want < 0) want = 0
+						if (n["r", l] != want) { print f; exit }
+					}
+				}'
 		done | sort -u | tr '\n' ' ')
-		if [ -n "$lost" ]; then
+		if [ -n "$off" ]; then
 			decision=review
-			summary=$(printf '%s\n\nThe sync held this for review: lines one side added are missing from %s' "$summary" "$lost")
+			summary=$(printf '%s\n\nThe sync held this for review: the result does not keep exactly both sides'"'"' changes in %s' "$summary" "$off")
 		fi
 	fi
 	git -C "$wt" commit -q -F - <<EOF || return 1
@@ -251,8 +312,14 @@ git fetch -q origin "$branch" || { log "fetch failed; retrying next run"; exit 1
 remote=$(git rev-parse FETCH_HEAD)
 # The remote revision as others left it: this machine's own notice commits on top do not count, so
 # publishing or updating the notice neither alerts again nor runs the resolver again.
+# Every machine's notice counts as its own, or two machines in conflict at once would each take the
+# other's notice for news and run their resolvers in turn without end.
+notice_only() {
+	case $(git log -1 --format=%s "$1") in "sync: "*" cannot merge") ;; *) return 1 ;; esac
+	[ -z "$(git diff-tree --no-commit-id --name-only -r "$1" | grep -v '^agent/work/sync-conflict-[^/]*\.md$')" ]
+}
 key=$remote
-while [ "$(git log -1 --format=%s "$key")" = "sync: $host cannot merge" ]; do key=$(git rev-parse "$key^"); done
+while notice_only "$key"; do key=$(git rev-parse -q --verify "$key^") || break; done
 
 if ! git merge-base --is-ancestor "$remote" HEAD; then
 	if ! git merge -q --no-edit "$remote"; then
@@ -271,7 +338,7 @@ if ! git merge-base --is-ancestor "$remote" HEAD; then
 				# Act on it now rather than at the next interval: apply an automatic merge, or put the
 				# proposal in the notice. Once only, so a run never loops.
 				if [ -z "${O2B_SYNC_RERUN:-}" ]; then
-					O2B_SYNC_RERUN=1 exec sh "$0"
+					O2B_SYNC_RERUN=1 exec sh "$self"
 				fi
 			fi
 		else

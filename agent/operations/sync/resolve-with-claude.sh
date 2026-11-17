@@ -2,7 +2,7 @@
 # A conflict resolver for sync.sh that asks Claude Code to resolve the conflicted files. See ../sync.md.
 # Enable it on one machine:  git config o2b.syncResolver "sh '<live-checkout>/agent/operations/sync/resolve-with-claude.sh'"
 # sync.sh runs it in a disposable worktree with the merge stopped at its conflicts, and sets
-# O2B_SYNC_RESULT, O2B_SYNC_CONFLICTS, O2B_SYNC_BRANCH, O2B_SYNC_HOST and O2B_SYNC_BRAIN.
+# O2B_SYNC_RESULT, O2B_SYNC_CONFLICTS, O2B_SYNC_BRANCH and O2B_SYNC_HOST.
 set -u
 
 : "${O2B_SYNC_RESULT:?run by sync.sh}"

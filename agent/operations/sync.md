@@ -18,14 +18,14 @@ On a merge conflict it aborts the merge and alerts once per remote revision. Loc
 
 ### Conflict resolver
 
-A machine can also have the conflict resolved for it. Set `git config o2b.syncResolver '<command>'` in its live checkout, a per-machine setting that sync never commits. On a conflict, after the notice, the run starts that command once per revision of `origin` that others left. It runs in a disposable worktree outside the live checkout, with the merge stopped at its conflicts, so no session sees a half-merged brain. The command resolves and stages the conflicted files and writes a result: `auto` or `review`, then a short account of what each side wrote and what the merge keeps and drops.
+A machine can also have the conflict resolved for it. Set `git config o2b.syncResolver '<command>'` in its live checkout, a per-machine setting that sync never commits. On a conflict, after the notice, the run starts that command once per revision of `origin` that others left; conflict notices from any machine do not count as a new revision. It runs in a disposable worktree outside the live checkout, with the merge stopped at its conflicts, so no session sees a half-merged brain. The command resolves and stages the conflicted files and writes a result: `auto` or `review`, then a short account of what each side wrote and what the merge keeps and drops.
 
-The sync trusts none of that. It drops the attempt, alerts, and leaves the conflict to a person when the resolver changes any path Git had merged by itself, leaves a conflict marker or an unmerged path, writes a possible credential, or gives no decision or account. It holds an `auto` merge for review when any line either side added is missing from the result. What passes is kept as the merge commit `refs/o2b-sync/resolution` and then:
+The sync trusts none of that. It drops the attempt, alerts, and leaves the conflict to a person when the resolver changes any path Git had merged by itself, ends the merge, leaves a conflict marker or an unmerged path, writes a possible credential in a conflicted file or its account, gives no decision or account, or runs longer than `o2b.syncResolverTimeout` seconds (default 900). It holds an `auto` merge for review unless every non-blank line of the conflicted files appears exactly as often as the base plus both sides' changes: a line either side added is kept, and a line either side deleted does not come back. What passes is kept as the merge commit `refs/o2b-sync/resolution` and then:
 
 - `auto` is applied at once and pushed, and the run alerts on that machine that it resolved a conflict on its own. The merge commit carries the account.
-- `review` waits for the owner. The notice gains a **Proposed merge** section with the account and how to inspect it, and its `for_you` asks the owner to accept it. Running `sh <live-checkout>/agent/operations/sync/sync.sh accept` on that machine applies it and pushes. Merging by hand instead also clears it.
+- `review` waits for the owner. The notice gains a **Proposed merge** section with the account and how to inspect it, and its `for_you` asks the owner to accept it with the command it prints, `sh <live-checkout>/agent/operations/sync/sync.sh accept <commit>`, run on that machine. That applies it and pushes. `accept` refuses a commit other than the waiting proposal, so a proposal replaced after the owner read the notice is never applied in its place, and it fails rather than waiting while Git is busy or another run holds the checkout. Merging by hand instead also clears the proposal.
 
-A proposal that no longer merges into the branch is dropped, and the resolver tries again. When `origin` moves on while the conflict stands, the resolver gets another try at the new revision.
+A waiting proposal stands while it still merges with `origin`. One that no longer does is replaced at the next new revision of `origin`, or dropped and retried when it no longer merges into the branch. A resolver that failed is not retried for the same revision; to retry it at once, delete `.git/o2b-sync-resolver-tried` in that checkout.
 
 [resolve-with-claude.sh](sync/resolve-with-claude.sh) is a resolver that asks Claude Code to do it, keeping the later dated decision where the two sides disagree and both sides' additions otherwise, and choosing `review` whenever it drops, overrides or chooses anything. A scheduled run cannot renew an interactive sign-in, so it needs a long-lived token from `claude setup-token` in the macOS keychain under the service `o2b-sync-claude`, or in `CLAUDE_CODE_OAUTH_TOKEN`. To enable it on a machine:
 
@@ -34,7 +34,7 @@ security add-generic-password -a "$USER" -s o2b-sync-claude -w
 git config o2b.syncResolver "sh '$PWD/agent/operations/sync/resolve-with-claude.sh'"
 ```
 
-Run both in the live checkout. The first prompts for the token.
+Run both in the live checkout. The first prompts for the token. Each run of the sync holds `.git/o2b-sync.lock` while it works, so `accept` and a scheduled run never interleave.
 
 ## Install
 
