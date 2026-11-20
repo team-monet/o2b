@@ -6,6 +6,14 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd -P)
 root=$(git -C "$here" rev-parse --show-toplevel)
 interval=${1:-300}
+# Refuse before touching the installed job: a bad interval would leave launchd an unparseable plist.
+# Nine digits at most keeps the value well inside a plist integer.
+case $interval in
+*[!0-9]* | 0* | ??????????*)
+	echo "refusing: interval must be a whole number of seconds above zero, not '$interval'" >&2
+	exit 2
+	;;
+esac
 label=local.o2b.sync
 plist="$HOME/Library/LaunchAgents/$label.plist"
 logfile="$HOME/Library/Logs/o2b-sync.log"

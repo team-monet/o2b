@@ -196,8 +196,14 @@ class CheckBrainTest(unittest.TestCase):
         code, out = self.run_check()
         self.assertEqual(code, 0, out)
 
-    def test_long_run_in_a_url_path_trips_auto_sync_but_is_no_secret(self):
+    def test_long_run_starting_a_url_path_segment_passes(self):
         token = "s" + "k-" + "a" * 24  # assembled so this file holds no match itself
+        write(self.root, "notes.md", f"See example.com/files/{token}.html\n")
+        code, out = self.run_check()
+        self.assertEqual(code, 0, out)
+
+    def test_long_run_inside_a_url_path_word_trips_auto_sync_but_is_no_secret(self):
+        token = "ri" + "sk-" + "a" * 24  # assembled so this file holds no match itself
         write(self.root, "notes.md", f"See example.com/files/{token}.html\n")
         code, out = self.run_check()
         self.assertEqual(code, 1, out)
