@@ -420,7 +420,14 @@ sync_line() {
 	case_before=$(head_of a)
 	run a
 }
-committed() { sync_line "$1"; [ "$(head_of a)" != "$case_before" ]; }
+committed() {
+	sync_line "$1"
+	[ "$(head_of a)" != "$case_before" ]
+	moved=$?
+	# A wrongly blocked line would otherwise block every later case too.
+	[ "$moved" -eq 0 ] || rm -f "$tmp/a/case-$case_n.md"
+	return $moved
+}
 blocked() {
 	sync_line "$1"
 	[ "$(head_of a)" = "$case_before" ] && tail -1 "$tmp/alerts" | grep -qF "case-$case_n.md"
@@ -436,6 +443,8 @@ url="https://news.example.com/2026/10/15/${sk}-acme-third-quarter-profit-cloud-d
 check "URL whose path starts with sk- is committed" 'committed "$url"'
 check "that URL in a Markdown link is committed" 'committed "[Acme posts record third-quarter profit]($url)"'
 check "that URL in a sentence is committed" 'committed "Acme beat estimates on cloud demand, Example News reported at $url on Thursday."'
+long="https://news.example.com/2026/10/15/${sk}-acmeandglobexnewsupplydeal.html"
+check "URL path segment with a long unbroken slug after sk- is committed" 'committed "$long"'
 check "word ending in sk before a hyphenated slug is committed" 'committed "Compare the ri${sk}-adjusted-return-on-capital-model with last year."'
 note="${sk}-acme-pricing-outlook.md"
 check "relative link to a note whose name starts with sk- is committed" 'committed "[notes]($note)"'
@@ -495,6 +504,23 @@ done
 alerts_before=$(alerts)
 (HOME="$tmp/home"; PATH="$tmp/nopy"; export HOME PATH; run r; run r)
 check "missing python3 alerts once" '[ "$(alerts)" = $((alerts_before + 1)) ] && tail -1 "$tmp/alerts" | grep -q python3'
+
+# The installer refuses a bad interval before it writes a plist or touches launchd. It runs from a
+# copy inside live clone a, with launchctl stubbed, so no real job is ever touched.
+cp "$(dirname "$sync_src")/install-macos.sh" "$tmp/a/agent/operations/sync/install-macos.sh"
+printf '#!/bin/sh\necho "$*" >>"%s/launchctl"\n' "$tmp" >"$tmp/bin/launchctl"
+chmod +x "$tmp/bin/launchctl"
+install_job() { HOME="$tmp/inst" sh "$tmp/a/agent/operations/sync/install-macos.sh" "$@" >/dev/null 2>&1; }
+if [ "$(command -v launchctl)" != "$tmp/bin/launchctl" ]; then
+	echo "FAIL launchctl stub is not first on PATH; skipping installer checks so the real job is not touched"
+	failed=1
+else
+plist="$tmp/inst/Library/LaunchAgents/local.o2b.sync.plist"
+for bad in 5m abc 300.5 0 007 -60 1234567890 99999999999999999999; do
+	check "installer refuses interval '$bad'" '! install_job "$bad" && [ ! -e "$plist" ] && [ ! -e "$tmp/launchctl" ]'
+done
+check "installer accepts a whole number of seconds" 'install_job 600 && grep -q "<integer>600</integer>" "$plist" && grep -q bootstrap "$tmp/launchctl"'
+fi
 
 if [ "$failed" -ne 0 ]; then
 	echo "--- sync log"
