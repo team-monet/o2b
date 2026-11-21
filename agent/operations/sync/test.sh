@@ -516,10 +516,17 @@ if [ "$(command -v launchctl)" != "$tmp/bin/launchctl" ]; then
 	failed=1
 else
 plist="$tmp/inst/Library/LaunchAgents/local.o2b.sync.plist"
-for bad in 5m abc 300.5 0 007 -60 1234567890 99999999999999999999; do
+for bad in 5m abc 300.5 0 007 -60 1234567890 99999999999999999999 90 420 7200; do
 	check "installer refuses interval '$bad'" '! install_job "$bad" && [ ! -e "$plist" ] && [ ! -e "$tmp/launchctl" ]'
 done
-check "installer accepts a whole number of seconds" 'install_job 600 && grep -q "<integer>600</integer>" "$plist" && grep -q bootstrap "$tmp/launchctl"'
+check "installer accepts whole minutes that divide an hour" 'install_job 600 && grep -q bootstrap "$tmp/launchctl"'
+check "installer writes a calendar job, not an interval job" 'grep -q StartCalendarInterval "$plist" && ! grep -q "<key>StartInterval</key>" "$plist"'
+check "a 600-second interval runs at six minutes of the hour" '[ "$(grep -c "<key>Minute</key>" "$plist")" = 6 ] && grep -q "<integer>50</integer>" "$plist"'
+check "the default runs every five minutes" 'install_job && [ "$(grep -c "<key>Minute</key>" "$plist")" = 12 ] && grep -q "<integer>55</integer>" "$plist"'
+check "the job still runs once when it is loaded" 'grep -q "<key>RunAtLoad</key><true/>" "$plist"'
+check "the written plist parses" 'plutil -lint "$plist" >/dev/null 2>&1 || ! command -v plutil >/dev/null'
+check "an hourly interval runs once, at minute 0" 'install_job 3600 && [ "$(grep -c "<key>Minute</key>" "$plist")" = 1 ] && grep -q "<integer>0</integer>" "$plist"'
+check "a one-minute interval runs at every minute" 'install_job 60 && [ "$(grep -c "<key>Minute</key>" "$plist")" = 60 ] && grep -q "<integer>59</integer>" "$plist" && { plutil -lint "$plist" >/dev/null 2>&1 || ! command -v plutil >/dev/null; }'
 fi
 
 if [ "$failed" -ne 0 ]; then

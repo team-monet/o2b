@@ -38,7 +38,7 @@ Run both in the live checkout. The first prompts for the token. Each run of the 
 
 ## Install
 
-On macOS, run the installer from the live checkout. The optional argument is the interval in seconds (default 300):
+On macOS, run the installer from the live checkout. The optional argument is the interval in seconds (default 300); it must be whole minutes that divide an hour, because the job runs at fixed minutes of the hour:
 
 ```sh
 agent/operations/sync/install-macos.sh
@@ -57,6 +57,7 @@ Before relying on it, run [test.sh](sync/test.sh) on the host; it exercises sync
 
 ## Limits
 
+- On macOS the job is a calendar job (`StartCalendarInterval`), not an interval job: launchd held a `StartInterval` job for up to 20 hours while the login session sat in on-demand-only mode, and calendar jobs kept firing. Times missed during sleep are coalesced into one run on wake (`man launchd.plist`).
 - It commits whatever is on disk, including an actor's unfinished edits; other machines see them within one interval. Actors may still make deliberate commits.
 - The credential check matches common token formats only. An `sk-` key is missed when hyphens break its body into runs shorter than 20 characters, which happens to a random 100-character body about once in 16,000. Text still blocks the commit when `sk-` is followed, in one unbroken run of letters, digits, `_` and `-`, by 20 or more letters, digits or underscores in a row, such as an id or a snake_case name after `sk-`, unless `sk-` directly follows a `/`: a URL path segment or file name is let through, and so is a key placed right after a slash. Keep secrets outside the brain.
 - Without a conflict resolver it resolves no conflicts. With one, its checks are mechanical: they catch a lost line, not a lost meaning, so an `auto` merge is only as sound as the resolver's judgement, and every merge it applies is a commit a person can revert. A clean text merge can still combine contradictory edits in different places, so semantic conflicts need the same review as before.
