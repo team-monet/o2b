@@ -2,7 +2,7 @@
 
 Governing parent: [BRAIN.md](../../BRAIN.md)
 
-Read this guide when creating a workstream, inbox, brief, or the snapshot, or changing how one is kept. BRAIN.md carries the everyday habits: noticing open work at the start, capturing findings, recording handoffs, handing things to the owner, keeping their focus, and settling before reporting done. To sort captures, review open work, or choose a focus, follow [Review and focus](review-and-focus.md).
+Read this guide when creating a workstream, inbox, brief, or the snapshot, or changing how one is kept. BRAIN.md carries the everyday habits: noticing open work at the start, capturing findings, recording handoffs, handing things to the owner, keeping their focus, and settling work as it moves. To sort captures, review open work, or choose a focus, follow [Review and focus](review-and-focus.md).
 
 ## Where work lives
 
@@ -19,7 +19,7 @@ Project work never goes in `agent/work/`; when a project has no home yet, create
 
 Open a workstream when work that no tracker owns is handed to another session or will still be open at the end of a session. Small tasks need none, fine-grained tasks stay in the host's task state, and work a pull request or issue already tracks stays with that tracker.
 
-A workstream holds its objective, open questions, open steps, and links. Rationale, evidence, and design content go to their own home: the repository when the project has one, otherwise a document in the project folder linked from its README. Once content has landed there, remove the workstream's copy.
+A workstream holds its objective, open questions, open steps, and links. Rationale, evidence, and design content go to their own home: the repository when the project has one, otherwise a document in the project folder linked from its README. Once content has landed there, remove the workstream's copy. When a project's work is tracked in issues, its workstreams hold no step an issue tracks: progress and results go on the issue when the task's authorization covers posting there, and the workstream keeps the objective, links, and steps no tracker owns.
 
 On a continuation request, start with the relevant workstream or owning tracker. If the target is ambiguous, list the candidates and ask which one. Read open questions before steps, then search or follow links for the knowledge needed to continue, and verify current sources.
 
@@ -32,6 +32,8 @@ A step holds what is next, not what already happened, and says after its label w
 - `(waiting: <who>, since <date>)`: someone else must act first.
 
 A step with no tag means this is not known, not that anyone in particular moves it. Work it out before relying on it, and add the tag once the step's own words or its tracker settle it. A tag describes a step and commits no one. It is also separate from `for_you`: a `(you)` step reaches the snapshot's For you view only while it meets the test in `BRAIN.md`'s habit "Hand things to the owner".
+
+Keep a step to its next action. When it moves, rewrite it rather than add to it; what happened goes where it is used, or nowhere. Remove a finished step instead of marking it done. A decision or standing instruction is not a step. Add a step under Open steps of the workstream that owns the work, not the one the session is in.
 
 Status is a frontmatter property so views such as Obsidian Bases can list open work: `active`, or `paused` when explicitly held. Copy this shape, replacing placeholders and removing unused sample items. `../README.md` reaches the project, company, personal, or Work guide from each workstream home above:
 
